@@ -1,57 +1,59 @@
 #!/usr/bin/env bash
-# AgentMeter — one-command local demo.
+# AgentMeter - one-command demo against the REAL tUSD8 (bash; see scripts/demo.ps1 for Windows).
 #
-#   bash scripts/demo.sh
+#   PK=0x<private key funded with tQDAY and tUSD8 on Aevum testnet> bash scripts/demo.sh
 #
-# It forks Aevum testnet locally (real tUSD8 code, no faucet needed), deploys a mock
-# 6-decimal token + Meter, starts the metered API, then runs two agents:
-#   * a normal agent that opens/closes its own tab
-#   * a gasless agent that signs an EIP-3009 authorization and lets a relayer pay the gas
+# Runs a local anvil fork of Aevum testnet (same chain id, same tUSD8 bytecode), deploys
+# Meter against the canonical token, starts the metered API and pays it from a tab.
+# No funded account? Use scripts/demo-local.sh - it needs nothing but foundry and node.
 set -euo pipefail
+
+if [[ -z "${PK:-}" ]]; then
+  echo 'Set PK to a private key funded with tQDAY and tUSD8 on Aevum testnet.'
+  echo 'No funded key? Run scripts/demo-local.sh - it needs nothing but foundry and node.'
+  exit 1
+fi
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RPC="http://127.0.0.1:8546"
 PORT="${PORT:-8402}"
-ANVIL_PID=""
+TUSD8=0x456569838f1d43009A91ebA4263147Afd7233483
 
 cleanup() {
-  [[ -n "${ANVIL_PID}" ]] && kill "${ANVIL_PID}" 2>/dev/null || true
-  [[ -n "${API_PID:-}" ]] && kill "${API_PID}" 2>/dev/null || true
+  [[ -n "${API_PID:-}" ]] && kill "$API_PID" 2>/dev/null || true
+  [[ -n "${ANVIL_PID:-}" ]] && kill "$ANVIL_PID" 2>/dev/null || true
+  echo
+  echo 'done - anvil and the API have been stopped.'
 }
 trap cleanup EXIT
 
-echo "== 1/5 starting anvil (fork of Aevum testnet, chain 44005)"
-anvil --fork-url https://rpc-test.qday.info --chain-id 44005 --hardfork shanghai --port 8546 --silent &
+echo '== 1/5 starting anvil (fork of Aevum testnet, chain 44005)'
+anvil --fork-url https://rpc-test.qday.info --chain-id 44005 --hardfork shanghai --port 8546 --silent >/dev/null 2>&1 &
 ANVIL_PID=$!
-sleep 6
+sleep 8
 
-DEPLOYER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+echo '== 2/5 deploying Meter against the canonical tUSD8'
+cd "$ROOT/contracts"
+forge script script/Deploy.s.sol:DeployMeter --rpc-url "$RPC" --private-key "$PK" --broadcast >/dev/null
+METER=$(python3 -c "import json;print(json.load(open('broadcast/Deploy.s.sol/44005/run-latest.json'))['transactions'][0]['contractAddress'])")
+echo "   token $TUSD8"
+echo "   meter $METER"
 
-echo "== 2/5 deploying mock tUSD8 + Meter"
-cd "${ROOT}/contracts"
-TOKEN=$(forge create src/mocks/MockUSD8.sol:MockUSD8 --rpc-url "${RPC}" --private-key "${DEPLOYER_KEY}" --broadcast \
-  | awk '/Deployed to:/ {print $3}')
-METER=$(forge create src/Meter.sol:Meter --rpc-url "${RPC}" --private-key "${DEPLOYER_KEY}" --broadcast \
-  --constructor-args "${TOKEN}" | awk '/Deployed to:/ {print $3}')
-echo "   token ${TOKEN}"
-echo "   meter ${METER}"
-
-echo "== 3/5 funding the demo agents"
-cast send "${TOKEN}" "mint(address,uint256)" 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 100000000 \
-  --rpc-url "${RPC}" --private-key "${DEPLOYER_KEY}" >/dev/null
-
-echo "== 4/5 starting the metered API on :${PORT}"
-cd "${ROOT}/service"
-[[ -d node_modules ]] || npm install --no-audit --no-fund
-RPC_URL="${RPC}" METER="${METER}" TOKEN="${TOKEN}" PORT="${PORT}" node meter402.mjs &
+echo "== 3/5 starting the metered API on :$PORT"
+cd "$ROOT/service"
+[[ -d node_modules ]] || npm install --no-audit --no-fund >/dev/null
+export RPC_URL="$RPC" CHAIN_ID=44005 METER="$METER" TOKEN="$TUSD8" PORT="$PORT" PROVIDER_KEY="$PK"
+node meter402.mjs >/tmp/agentmeter-api.log 2>&1 &
 API_PID=$!
-sleep 3
+sleep 4
 
-echo "== 5/5 running the agents"
-curl -s "http://127.0.0.1:${PORT}/health"; echo
-RPC_URL="${RPC}" METER="${METER}" TOKEN="${TOKEN}" API="http://127.0.0.1:${PORT}" node agent.mjs 5
+echo '== 4/5 paying for calls out of a tab'
+export API="http://127.0.0.1:$PORT" AGENT_KEY="$PK"
+echo '-- tab sized to exactly the planned spend: the next call must be refused'
+CAP_MULT=1 node agent.mjs 3
 echo
-RPC_URL="${RPC}" METER="${METER}" TOKEN="${TOKEN}" API="http://127.0.0.1:${PORT}" node agent-gasless.mjs 3
+echo '-- same agent, tab with 2x headroom: the unused escrow comes back on close'
+CAP_MULT=2 node agent.mjs 3
+echo
 
-echo
-echo "done — anvil and the API will shut down with this script."
+echo '== 5/5 done - the gasless path needs an unfunded agent plus a relayer, see agent-gasless.mjs'
