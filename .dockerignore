@@ -1,0 +1,8 @@
+.git
+**/node_modules
+contracts/out
+contracts/cache
+contracts/broadcast
+contracts/lib
+*.mp4.tmp
+media/*.png
