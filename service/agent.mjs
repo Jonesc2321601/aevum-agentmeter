@@ -53,7 +53,10 @@ async function main() {
   const price = BigInt(probeBody.pricePerCall);
 
   // ---- 2. open a tab covering CALLS calls
-  const cap = price * BigInt(CALLS);
+  // CAP_MULT adds headroom to the escrow so the demo can show a real refund:
+// CAP_MULT=2 with 3 calls leaves half the tab unspent, which closeTab returns.
+const CAP_MULT = Number(process.env.CAP_MULT || 1);
+const cap = price * BigInt(CALLS) * BigInt(CAP_MULT);
   const bal = await pub.readContract({ address: TOKEN, abi: tokenAbi, functionName: 'balanceOf', args: [agent.address] });
   log(`2) token balance ${formatUnits(bal, 6)} · opening tab with cap ${formatUnits(cap, 6)}`);
   if (bal < cap) throw new Error('agent is short on tUSD8');
