@@ -68,6 +68,62 @@ function analyze(input) {
   };
 }
 
+/** Validate a tab for a paid call; returns { error } or the tab plus its remaining balance. */
+async function checkTab(tabId) {
+  const tab = await readTab(tabId);
+  if (!tab) return { error: 'unknown_tab', tabId };
+  if (tab.closed) return { error: 'tab_closed', tabId };
+  if (tab.provider.toLowerCase() !== provider.address.toLowerCase())
+    return { error: 'tab_payee_mismatch', tabProvider: tab.provider, provider: provider.address };
+  if (BigInt(Math.floor(Date.now() / 1000)) > Number(tab.validUntil))
+    return { error: 'tab_expired', validUntil: tab.validUntil };
+  const left = await pub.readContract({ address: METER, abi: meterAbi, functionName: 'remaining', args: [tabId] });
+  if (left < tab.pricePerCall) return { error: 'tab_empty', remaining: left.toString() };
+  return { tab, left };
+}
+
+/**
+ * CoinMarketCap keyless market data (no API key, no signup — CMC's public data-api).
+ * This is the metered product for the CMC hackathon track: an agent pays per quote in tUSD8.
+ */
+const CMC_LISTING = 'https://api.coinmarketcap.com/data-api/v3/cryptocurrency/listing'
+  + '?start=1&limit=500&sortBy=market_cap&sortType=desc&convert=USD';
+let cmcCache = { at: 0, rows: [] };
+
+async function cmcRows() {
+  if (Date.now() - cmcCache.at < 60_000 && cmcCache.rows.length) return cmcCache.rows;
+  const r = await fetch(CMC_LISTING, { headers: { 'user-agent': 'agentmeter/1.0' } });
+  if (!r.ok) throw new Error(`cmc_listing_${r.status}`);
+  const j = await r.json();
+  const rows = (j?.data?.cryptoCurrencyList || []).map((c) => ({
+    id: c.id,
+    symbol: c.symbol,
+    name: c.name,
+    slug: c.slug,
+    priceUsd: c.quotes?.[0]?.price ?? null,
+    change1h: c.quotes?.[0]?.percentChange1h ?? null,
+    change24h: c.quotes?.[0]?.percentChange24h ?? null,
+    change7d: c.quotes?.[0]?.percentChange7d ?? null,
+    marketCapUsd: c.quotes?.[0]?.marketCap ?? null,
+    volume24hUsd: c.quotes?.[0]?.volume24h ?? null,
+    rank: c.cmcRank ?? null,
+  }));
+  cmcCache = { at: Date.now(), rows };
+  return rows;
+}
+
+async function marketQuote(symbol) {
+  const want = String(symbol || 'BTC').trim().toUpperCase();
+  const rows = await cmcRows();
+  const row = rows.find((x) => x.symbol === want);
+  if (!row) {
+    const err = new Error('symbol_not_found');
+    err.status = 404;
+    throw err;
+  }
+  return { ...row, source: 'coinmarketcap keyless data-api', fetchedAt: new Date().toISOString() };
+}
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
   const route = url.pathname;
@@ -118,6 +174,45 @@ const server = createServer(async (req, res) => {
     // serve the resource, then settle on-chain
     const requestId = keccak256(toHex(`${tabId}:${Date.now()}:${Math.random()}`));
     const result = analyze(input);
+    let txHash = null;
+    let settleError = null;
+    try {
+      txHash = await wallet.writeContract({
+        address: METER, abi: meterAbi, functionName: 'charge', args: [tabId, requestId, 1n], chain, account: provider,
+      });
+      await pub.waitForTransactionReceipt({ hash: txHash });
+    } catch (e) {
+      settleError = String(e?.shortMessage || e?.message || e).slice(0, 200);
+    }
+    const after = await pub.readContract({ address: METER, abi: meterAbi, functionName: 'remaining', args: [tabId] });
+    return json(res, 200, { result, settlement: { requestId, txHash, settled: !!txHash && !settleError, error: settleError, remaining: after.toString() } });
+  }
+
+  if (route === '/api/market' && req.method === 'POST') {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    let parsed;
+    try { parsed = JSON.parse(body || '{}'); } catch { return json(res, 400, { error: 'bad json' }); }
+    const symbol = String(parsed.symbol || 'BTC').slice(0, 12);
+
+    if (!tabId) {
+      return json(res, 402, {
+        error: 'payment_required',
+        how: 'open a tab on the Meter contract, then retry with header x-tab: <tabId>',
+        chainId: CHAIN_ID, meter: METER, token: TOKEN, provider: provider.address,
+        pricePerCall: PRICE_PER_CALL.toString(), decimals: 6,
+      });
+    }
+    const gate = await checkTab(tabId);
+    if (gate.error) return json(res, 402, gate);
+
+    const requestId = keccak256(toHex(`${tabId}:${Date.now()}:${Math.random()}`));
+    let result;
+    try {
+      result = await marketQuote(symbol);
+    } catch (e) {
+      return json(res, e.status || 502, { error: String(e.message || e), charged: false });
+    }
     let txHash = null;
     let settleError = null;
     try {
