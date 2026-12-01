@@ -1,5 +1,22 @@
 # AgentMeter — DoraHacks submission pack (Aevum Builder Challenge #1)
 
+## Submitted
+
+| Field | Value |
+| --- | --- |
+| Hackathon | Aevum Builder Challenge #1 (QDay), `dorahacks.io/hackathon/qday` |
+| Build page | https://dorahacks.io/build/52802 |
+| Submission id | 58574 (published to hackathon 2442) |
+| Repo | https://github.com/Jonesc2321601/aevum-agentmeter |
+| Demo video | https://jonesc2321601.github.io/media/agentmeter-demo.mp4 |
+| Status | submitted; judging 12–14 Dec, demo day 15 Dec |
+
+Deployment note: the Aevum testnet faucet is gated by a Cloudflare Turnstile challenge that cannot be
+solved from an automated browser, so the live deployment to chain id 44005 is the one step that still
+needs a human hand. Everything else in this pack was measured locally on an anvil chain with the same
+chain id, the same tUSD8 address and the same contract bytecode, and the fork tests run against the real
+tUSD8 token on the public testnet RPC.
+
 ## One-liner
 
 **AgentMeter lets an AI agent pay for API calls out of a capped tUSD8 tab instead of one
